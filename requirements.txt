@@ -1,0 +1,4 @@
+requests==2.32.5
+beautifulsoup4==4.15.0
+surt==0.3.1
+pagefind[extended]==1.6.0

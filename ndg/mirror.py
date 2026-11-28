@@ -1,0 +1,295 @@
+"""Rebuild neglecteddiseases.gov as a static, read-only site from Wayback Machine copies.
+
+    python -m ndg.mirror index      # capture index for the domain -> DATA/index.tsv
+    python -m ndg.mirror fetch      # newest good copy (before the Jan 31, 2025 notice) of every page and file -> DATA/raw
+    python -m ndg.mirror build      # rewrite links, add the archive banner -> PUBLIC, then Pagefind search
+
+Only Wayback Machine copies are used (id_: the file as archived). Pages come from the WordPress site (Sept 2020 on).
+Anything the site linked that we do not hold points to the Wayback Machine, never to the live web.
+"""
+import collections, hashlib, html, json, os, re, shutil, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlsplit, unquote
+import requests, surt
+from bs4 import BeautifulSoup
+
+DATA = os.environ.get("NDG_DATA", "data")
+PUBLIC = os.environ.get("NDG_PUBLIC", "public")
+BASE = os.environ.get("NDG_BASE", "/neglecteddiseases/")
+CUTOFF = "20250131230000"          # the maintenance notice was first archived 2025-01-31 23:10 UTC
+WP_FROM = "20200901000000"         # the WordPress site; earlier pages belong to the older site
+UA = "WaybackMachineLabs-NeglectedDiseasesRebuild/1.0 (Internet Archive; +https://wayback-labs.sf.archive.org/neglecteddiseases/)"
+RAW = "https://web.archive.org/web/{ts}id_/{url}"
+WB = "https://web.archive.org/web/{ts}/{url}"
+HOSTS = {"neglecteddiseases.gov", "www.neglecteddiseases.gov"}
+DROP_SCRIPTS = re.compile(r"googletagmanager|google-analytics|gtag\(|dap\.digitalgov|Universal-Federated-Analytics|siteimproveanalytics", re.I)
+
+
+def key(u):
+    try:
+        return surt.surt(u)
+    except Exception:
+        return None
+
+
+def own(u):
+    h = (urlsplit(u).hostname or "").lower()
+    return h in HOSTS
+
+
+# ------------------------------------------------------------------ index
+def index():
+    os.makedirs(DATA, exist_ok=True)
+    s = requests.Session(); s.headers["User-Agent"] = UA
+    n = int(s.get("https://web.archive.org/cdx/search/cdx?url=neglecteddiseases.gov&matchType=domain&showNumPages=true").text)
+    with open(os.path.join(DATA, "index.tsv"), "w") as out:
+        for p in range(n):
+            for attempt in range(6):
+                r = s.get("https://web.archive.org/cdx/search/cdx", params=dict(url="neglecteddiseases.gov", matchType="domain",
+                          fl="urlkey,timestamp,original,statuscode,mimetype,length", page=p), timeout=600)
+                if r.ok:
+                    break
+                time.sleep(30)
+            r.raise_for_status()
+            for line in r.text.splitlines():
+                out.write("\t".join(line.split(" ", 5)) + "\n")
+            print("index page", p + 1, "of", n, flush=True)
+
+
+def load_index():
+    good = collections.defaultdict(list)          # urlkey -> [(ts, original, mime)] good copies before the cutoff
+    for line in open(os.path.join(DATA, "index.tsv")):
+        p = line.rstrip("\n").split("\t")
+        if len(p) >= 5 and p[3] == "200" and p[1] < CUTOFF:
+            good[p[0]].append((p[1], p[2], p[4].lower()))
+    for v in good.values():
+        v.sort()
+    return good
+
+
+# ------------------------------------------------------------------ fetch
+def local_path(u, mime=""):
+    """the file name a URL gets in the static site (without BASE)"""
+    sp = urlsplit(u)
+    path = unquote(sp.path) or "/"
+    if sp.query:
+        h = hashlib.sha1(sp.query.encode()).hexdigest()[:10]
+        root, ext = os.path.splitext(path.rstrip("/") or "/index")
+        if not ext or "html" in mime:
+            return (path.rstrip("/") + "/q-" + h + "/index.html").lstrip("/")
+        return (root + "-q" + h + ext).lstrip("/")
+    if path.endswith("/"):
+        return (path + "index.html").lstrip("/")
+    root, ext = os.path.splitext(path)
+    if not ext and ("html" in mime or not mime):
+        return (path + "/index.html").lstrip("/")
+    return path.lstrip("/")
+
+
+def fetch():
+    good = load_index()
+    manifest_f = os.path.join(DATA, "manifest.json")
+    manifest = json.load(open(manifest_f)) if os.path.exists(manifest_f) else {}
+    # seeds: every WordPress-era page (no search terms) with a good copy
+    queue = collections.deque()
+    seen = set()
+    for k, v in good.items():
+        ts, orig, mime = v[-1]
+        if "html" in mime and ts >= WP_FROM and "?" not in orig and not k.startswith("gov,neglecteddiseases,uat"):
+            queue.append(orig)
+    queue.appendleft("https://www.neglecteddiseases.gov/")
+    lock = threading.Lock()
+    sess = threading.local()
+    stats = collections.Counter()
+
+    def get(u):
+        k = key(u)
+        if not k or k in seen:
+            return []
+        with lock:
+            seen.add(k)
+        if k in manifest:
+            return discover(manifest[k], u)
+        v = good.get(k)
+        if not v:
+            stats["not archived"] += 1
+            return []
+        ts, orig, mime = v[-1]
+        if "html" in mime and ts < WP_FROM:
+            stats["old site page, skipped"] += 1
+            return []
+        if not hasattr(sess, "s"):
+            sess.s = requests.Session(); sess.s.headers["User-Agent"] = UA
+        for attempt in range(5):
+            try:
+                r = sess.s.get(RAW.format(ts=ts, url=orig), timeout=(20, 180))
+            except requests.RequestException:
+                time.sleep(10); continue
+            if r.status_code == 429:
+                time.sleep(60); continue
+            if r.status_code >= 500:
+                time.sleep(15); continue
+            break
+        else:
+            stats["fetch failed"] += 1
+            return []
+        if r.status_code != 200:
+            stats["http %d" % r.status_code] += 1
+            return []
+        lp = local_path(orig, mime)
+        f = os.path.join(DATA, "raw", lp)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "wb").write(r.content)
+        rec = dict(url=orig, ts=ts, mime=mime, path=lp)
+        with lock:
+            manifest[k] = rec
+            stats["fetched"] += 1
+        return discover(rec, u)
+
+    def discover(rec, u):
+        f = os.path.join(DATA, "raw", rec["path"])
+        out = []
+        if "html" in rec["mime"]:
+            soup = BeautifulSoup(open(f, "rb").read(), "html.parser")
+            for tag in soup.find_all(True):
+                for a in ("href", "src", "data-src", "poster"):
+                    if tag.get(a):
+                        out.append(urljoin(rec["url"], tag[a].strip()))
+                for a in ("srcset", "data-srcset"):
+                    for part in (tag.get(a) or "").split(","):
+                        if part.strip():
+                            out.append(urljoin(rec["url"], part.strip().split()[0]))
+                if tag.get("style"):
+                    out += [urljoin(rec["url"], m) for m in CSSURL.findall(tag["style"])]
+            for st in soup.find_all("style"):
+                out += [urljoin(rec["url"], m) for m in CSSURL.findall(st.get_text())]
+        elif "css" in rec["mime"] or rec["path"].endswith(".css"):
+            out += [urljoin(rec["url"], m) for m in CSSURL.findall(open(f, encoding="utf-8", errors="replace").read())]
+        keep = []
+        for x in out:
+            x = x.split("#")[0]
+            if own(x) and "?s=" not in x and "/wp-json/" not in x and "/feed" not in x and "/wp-admin" not in x:
+                keep.append(x)
+        return keep
+
+    t0 = time.time()
+    with ThreadPoolExecutor(6) as ex:
+        while queue:
+            batch = [queue.popleft() for _ in range(min(len(queue), 60))]
+            for found in ex.map(get, batch):
+                for x in found:
+                    if key(x) not in seen:
+                        queue.append(x)
+            json.dump(manifest, open(manifest_f, "w"))
+            print(time.strftime("%T"), "queue", len(queue), dict(stats), flush=True)
+    print("done in %.0f min" % ((time.time() - t0) / 60), dict(stats), "held:", len(manifest))
+
+
+CSSURL = re.compile(r"""url\(\s*['"]?([^'")]+?)['"]?\s*\)""")
+
+
+# ------------------------------------------------------------------ build
+BANNER = """<div id="ia-archive-banner" data-pagefind-ignore style="all:initial;display:block;background:#1d1f24;color:#eceef2;font:14px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:9px 16px;position:relative;z-index:99999;border-bottom:4px solid #ba0c2f">
+<span style="all:unset;display:block;max-width:1180px;margin:0 auto;font:inherit;color:inherit">
+<b style="font:inherit;font-weight:700;color:#fff">Archived copy, read-only.</b> neglecteddiseases.gov was USAID's Neglected Tropical Disease Program site. It was replaced by a "maintenance" notice on Jan 31, 2025 and no longer resolves. This static copy is rebuilt from Wayback Machine captures; this page as archived {DATE} &middot;
+<a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{WB}">view in the Wayback Machine</a> &middot;
+<a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{BASE}about-this-archive/">about this archive</a> &middot;
+<a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{BASE}search/">search</a>
+</span></div>"""
+
+
+def fmt(ts):
+    return time.strftime("%b %-d, %Y", time.strptime(ts[:8], "%Y%m%d"))
+
+
+def build():
+    good = load_index()
+    manifest = json.load(open(os.path.join(DATA, "manifest.json")))
+    held = {k: r for k, r in manifest.items()}
+    nxt = PUBLIC + ".next"
+    shutil.rmtree(nxt, ignore_errors=True)
+    os.makedirs(nxt)
+
+    def rewrite(u, base_url):
+        u = u.strip()
+        if not u or u.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+            return u
+        full = urljoin(base_url, u)
+        frag = ("#" + full.split("#", 1)[1]) if "#" in full else ""
+        full = full.split("#")[0]
+        sp = urlsplit(full)
+        if sp.scheme not in ("http", "https"):
+            return u
+        k = key(full)
+        if own(full):
+            if "?s=" in full:
+                return BASE + "search/"
+            if k in held:
+                p = held[k]["path"]
+                if p.endswith("index.html"):
+                    p = p[: -len("index.html")]
+                return BASE + p + frag
+            v = good.get(k)
+            return WB.format(ts=(v[-1][0] if v else CUTOFF), url=full) + frag
+        # other sites: the Wayback Machine's copy from the same time
+        return WB.format(ts=CUTOFF, url=full) + frag
+
+    pages = 0
+    for k, rec in held.items():
+        src = os.path.join(DATA, "raw", rec["path"])
+        dst = os.path.join(nxt, rec["path"])
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if "html" in rec["mime"]:
+            soup = BeautifulSoup(open(src, "rb").read(), "html.parser")
+            for s in soup.find_all("script"):
+                if DROP_SCRIPTS.search((s.get("src") or "") + s.get_text()):
+                    s.decompose()
+            for tag in soup.find_all(True):
+                for a in ("href", "src", "data-src", "poster", "action"):
+                    if tag.get(a):
+                        tag[a] = rewrite(tag[a], rec["url"])
+                for a in ("srcset", "data-srcset"):
+                    if tag.get(a):
+                        parts = []
+                        for part in tag[a].split(","):
+                            bits = part.strip().split()
+                            if bits:
+                                parts.append(" ".join([rewrite(bits[0], rec["url"])] + bits[1:]))
+                        tag[a] = ", ".join(parts)
+                if tag.get("style"):
+                    tag["style"] = CSSURL.sub(lambda m: "url(%s)" % rewrite(m.group(1), rec["url"]), tag["style"])
+            for st in soup.find_all("style"):
+                if st.string:
+                    st.string = CSSURL.sub(lambda m: "url(%s)" % rewrite(m.group(1), rec["url"]), st.string)
+            for form in soup.find_all("form"):
+                if form.find("input", attrs={"name": "s"}):
+                    form["action"] = BASE + "search/"
+                    form["method"] = "get"
+                    for i in form.find_all("input", attrs={"name": "s"}):
+                        i["name"] = "q"
+            if soup.body:
+                soup.body.insert(0, BeautifulSoup(BANNER.format(DATE=fmt(rec["ts"]), WB=WB.format(ts=rec["ts"], url=rec["url"]), BASE=BASE), "html.parser"))
+            open(dst, "w", encoding="utf-8").write(str(soup))
+            pages += 1
+        elif "css" in rec["mime"] or rec["path"].endswith(".css"):
+            css = open(src, encoding="utf-8", errors="replace").read()
+            open(dst, "w", encoding="utf-8").write(CSSURL.sub(lambda m: "url(%s)" % rewrite(m.group(1), rec["url"]), css))
+        else:
+            shutil.copyfile(src, dst)
+    for name in os.listdir(os.path.join(os.path.dirname(__file__), "..", "static")):
+        d = os.path.join(nxt, name.replace(".html", ""), "index.html") if name.endswith(".html") and name != "404.html" else os.path.join(nxt, name)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        t = open(os.path.join(os.path.dirname(__file__), "..", "static", name), encoding="utf-8").read()
+        t = t.replace("{BASE}", BASE).replace("{PAGES}", "{:,}".format(pages)).replace("{FILES}", "{:,}".format(len(held)))
+        open(d, "w", encoding="utf-8").write(t)
+    subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner"], check=True)
+    if os.path.exists(PUBLIC):
+        shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
+        os.rename(PUBLIC, PUBLIC + ".old")
+    os.rename(nxt, PUBLIC)
+    shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
+    print("built", pages, "pages,", len(held), "files ->", PUBLIC)
+
+
+if __name__ == "__main__":
+    {"index": index, "fetch": fetch, "build": build}.get((sys.argv[1:] or [""])[0], lambda: print(__doc__))()
