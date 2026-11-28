@@ -22,7 +22,20 @@ UA = "WaybackMachineLabs-NeglectedDiseasesRebuild/1.0 (Internet Archive; +https:
 RAW = "https://web.archive.org/web/{ts}id_/{url}"
 WB = "https://web.archive.org/web/{ts}/{url}"
 HOSTS = {"neglecteddiseases.gov", "www.neglecteddiseases.gov"}
-DROP_SCRIPTS = re.compile(r"googletagmanager|google-analytics|gtag\(|dap\.digitalgov|Universal-Federated-Analytics|siteimproveanalytics", re.I)
+DROP_SCRIPTS = re.compile(r"googletagmanager|google-analytics|gtag\(|dap\.digitalgov|Universal-Federated-Analytics|siteimproveanalytics|go-mpulse|BOOMR", re.I)
+LEFT = re.compile(r"(https?://web\.archive\.org/web/\d+[a-z_]*/)?(https?:(?:\\?/){2}(?:www\.)?neglecteddiseases\.gov[^\s\"'()<>]*)", re.I)
+ORIGIN = re.compile(r"https?:(\\?/){2}(www\.)?neglecteddiseases\.gov(\\?/)?", re.I)   # also JSON-escaped https:\/\/
+
+
+JUNK = re.compile(r"(/\.well-known/|'|%27|/(app-)?ads\.txt$|/asdfghjkl)", re.I)
+STUB = b"window.location.href = 'https://www.neglecteddiseases.gov'"
+
+
+def valid(data, mime):
+    """a real copy of the file, not a redirect stub served for a nearby capture"""
+    if "html" in mime:
+        return len(data) >= 1500 and STUB not in data
+    return len(data) > 0
 
 
 def key(u):
@@ -95,8 +108,12 @@ def fetch():
     seen = set()
     for k, v in good.items():
         ts, orig, mime = v[-1]
-        if "html" in mime and ts >= WP_FROM and "?" not in orig and not k.startswith("gov,neglecteddiseases,uat"):
+        if "html" in mime and ts >= WP_FROM and "?" not in orig and not k.startswith("gov,neglecteddiseases,uat") and not JUNK.search(orig):
             queue.append(orig)
+    # and every PDF the site ever served with a good copy (documents of all three site versions)
+    for k, v in good.items():
+        if any("pdf" in m for _, _, m in v) and not k.startswith("gov,neglecteddiseases,uat"):
+            queue.append([x for x in v if "pdf" in x[2]][-1][1])
     queue.appendleft("https://www.neglecteddiseases.gov/")
     lock = threading.Lock()
     sess = threading.local()
@@ -114,27 +131,32 @@ def fetch():
         if not v:
             stats["not archived"] += 1
             return []
-        ts, orig, mime = v[-1]
-        if "html" in mime and ts < WP_FROM:
-            stats["old site page, skipped"] += 1
+        if JUNK.search(u):
+            stats["junk address, skipped"] += 1
             return []
         if not hasattr(sess, "s"):
             sess.s = requests.Session(); sess.s.headers["User-Agent"] = UA
-        for attempt in range(5):
-            try:
-                r = sess.s.get(RAW.format(ts=ts, url=orig), timeout=(20, 180))
-            except requests.RequestException:
-                time.sleep(10); continue
-            if r.status_code == 429:
-                time.sleep(60); continue
-            if r.status_code >= 500:
-                time.sleep(15); continue
-            break
-        else:
-            stats["fetch failed"] += 1
-            return []
-        if r.status_code != 200:
-            stats["http %d" % r.status_code] += 1
+        r = None
+        if any("pdf" in m for _, _, m in v):
+            v = [x for x in v if "pdf" in x[2]]
+        for ts, orig, mime in reversed(v[-6:]):          # newest good copy first; older ones if it fails the check
+            if "html" in mime and ts < WP_FROM:
+                break
+            for attempt in range(5):
+                try:
+                    r = sess.s.get(RAW.format(ts=ts, url=orig), timeout=(20, 180))
+                except requests.RequestException:
+                    time.sleep(10); continue
+                if r.status_code == 429:
+                    time.sleep(60); continue
+                if r.status_code >= 500:
+                    time.sleep(15); continue
+                break
+            if r is not None and r.status_code == 200 and valid(r.content, mime):
+                break
+            r = None
+        if r is None:
+            stats["no usable copy"] += 1
             return []
         lp = local_path(orig, mime)
         f = os.path.join(DATA, "raw", lp)
@@ -244,6 +266,12 @@ def build():
             for s in soup.find_all("script"):
                 if DROP_SCRIPTS.search((s.get("src") or "") + s.get_text()):
                     s.decompose()
+                elif s.string and ORIGIN.search(s.string):
+                    # site settings inside scripts (e.g. ajax and logo addresses): point them here, not at the dead site
+                    s.string = ORIGIN.sub(lambda m: BASE.replace("/", "\\/") if "\\" in m.group(0) else BASE, s.string)
+            for l in soup.find_all("link", href=True):
+                if DROP_SCRIPTS.search(l["href"]):
+                    l.decompose()
             for tag in soup.find_all(True):
                 for a in ("href", "src", "data-src", "poster", "action"):
                     if tag.get(a):
@@ -269,7 +297,17 @@ def build():
                         i["name"] = "q"
             if soup.body:
                 soup.body.insert(0, BeautifulSoup(BANNER.format(DATE=fmt(rec["ts"]), WB=WB.format(ts=rec["ts"], url=rec["url"]), BASE=BASE), "html.parser"))
-            open(dst, "w", encoding="utf-8").write(str(soup))
+            out = str(soup)
+            # anything left (data-* attributes, inline filters, script settings): rewrite every remaining address on the site
+            def fix(m):
+                if m.group(1):
+                    return m.group(0)                     # already a Wayback Machine address
+                u = m.group(2)
+                esc = "\\/" in u
+                r = rewrite(html.unescape(u.replace("\\/", "/")), rec["url"])
+                return r.replace("/", "\\/") if esc else r
+            out = LEFT.sub(fix, out)
+            open(dst, "w", encoding="utf-8").write(out)
             pages += 1
         elif "css" in rec["mime"] or rec["path"].endswith(".css"):
             css = open(src, encoding="utf-8", errors="replace").read()
@@ -291,5 +329,21 @@ def build():
     print("built", pages, "pages,", len(held), "files ->", PUBLIC)
 
 
+def repair():
+    """drop held files that fail the check (redirect stubs, junk addresses) so fetch gets them again"""
+    mf = os.path.join(DATA, "manifest.json")
+    manifest = json.load(open(mf))
+    bad = [k for k, r in manifest.items() if JUNK.search(r["url"]) or
+           not valid(open(os.path.join(DATA, "raw", r["path"]), "rb").read(), r["mime"])]
+    for k in bad:
+        try:
+            os.remove(os.path.join(DATA, "raw", manifest[k]["path"]))
+        except OSError:
+            pass
+        del manifest[k]
+    json.dump(manifest, open(mf, "w"))
+    print("dropped", len(bad), "of", len(bad) + len(manifest))
+
+
 if __name__ == "__main__":
-    {"index": index, "fetch": fetch, "build": build}.get((sys.argv[1:] or [""])[0], lambda: print(__doc__))()
+    {"index": index, "fetch": fetch, "build": build, "repair": repair}.get((sys.argv[1:] or [""])[0], lambda: print(__doc__))()
