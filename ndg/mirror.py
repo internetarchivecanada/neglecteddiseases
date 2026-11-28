@@ -256,6 +256,30 @@ def build():
         # other sites: the Wayback Machine's copy from the same time
         return WB.format(ts=CUTOFF, url=full) + frag
 
+    # which pages go in the search index: one per document, its main content only
+    titles = {}
+    skip = set()
+    for k, rec in held.items():
+        if "html" not in rec["mime"]:
+            continue
+        if "/embed/" in rec["path"] or rec["path"].startswith(("author/", "feed/", "wp-json/")):
+            skip.add(k); continue
+        head = open(os.path.join(DATA, "raw", rec["path"]), "rb").read(200000)
+        m = re.search(rb'<link[^>]+rel=["\']canonical["\'][^>]*>', head)
+        if m:
+            c = re.search(rb'href=["\']([^"\']+)', m.group(0))
+            if c and key(urljoin(rec["url"], c.group(1).decode("utf-8", "replace"))) != k:
+                skip.add(k); continue
+        t = re.search(rb"<title>(.*?)</title>", head, re.S)
+        t = t.group(1).strip().lower() if t else b""
+        if t in titles:                     # same page at an older address: keep the newest copy
+            other = titles[t]
+            if held[other]["ts"] >= rec["ts"]:
+                skip.add(k); continue
+            skip.add(other)
+        titles[t] = k
+    print("search index: %d pages, %d copies/duplicates left out" % (len(titles), len(skip)))
+
     pages = 0
     for k, rec in held.items():
         src = os.path.join(DATA, "raw", rec["path"])
@@ -295,6 +319,9 @@ def build():
                     form["method"] = "get"
                     for i in form.find_all("input", attrs={"name": "s"}):
                         i["name"] = "q"
+            main = soup.find("main") or soup.find(id="content")
+            if main is not None and k not in skip:
+                main["data-pagefind-body"] = ""
             if soup.body:
                 soup.body.insert(0, BeautifulSoup(BANNER.format(DATE=fmt(rec["ts"]), WB=WB.format(ts=rec["ts"], url=rec["url"]), BASE=BASE), "html.parser"))
             out = str(soup)
@@ -320,7 +347,7 @@ def build():
         t = open(os.path.join(os.path.dirname(__file__), "..", "static", name), encoding="utf-8").read()
         t = t.replace("{BASE}", BASE).replace("{PAGES}", "{:,}".format(pages)).replace("{FILES}", "{:,}".format(len(held)))
         open(d, "w", encoding="utf-8").write(t)
-    subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner"], check=True)
+    subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner", "--force-language", "en"], check=True)
     if os.path.exists(PUBLIC):
         shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
         os.rename(PUBLIC, PUBLIC + ".old")
