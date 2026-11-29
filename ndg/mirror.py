@@ -216,6 +216,7 @@ BANNER = """<div id="ia-archive-banner" data-pagefind-ignore style="all:initial;
 <b style="font:inherit;font-weight:700;color:#fff">Archived copy, read-only.</b> neglecteddiseases.gov was USAID's Neglected Tropical Disease Program site. It was replaced by a "maintenance" notice on Jan 31, 2025 and no longer resolves. This static copy is rebuilt from Wayback Machine captures; this page as archived {DATE} &middot;
 <a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{WB}">view in the Wayback Machine</a> &middot;
 <a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{BASE}about-this-archive/">about this archive</a> &middot;
+<a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{BASE}files/">files in this archive</a> &middot;
 <a style="all:unset;color:#8ab4ff;text-decoration:underline;cursor:pointer" href="{BASE}search/">search</a>
 </span></div>"""
 
@@ -259,6 +260,7 @@ def build():
     # which pages go in the search index: one per document, its main content only
     titles = {}
     skip = set()
+    names = {}                              # page title for the files list
     for k, rec in held.items():
         if "html" not in rec["mime"]:
             continue
@@ -271,6 +273,7 @@ def build():
             if c and key(urljoin(rec["url"], c.group(1).decode("utf-8", "replace"))) != k:
                 skip.add(k); continue
         t = re.search(rb"<title>(.*?)</title>", head, re.S)
+        names[k] = html.unescape(t.group(1).decode("utf-8", "replace")).strip() if t else ""
         t = t.group(1).strip().lower() if t else b""
         if t in titles:                     # same page at an older address: keep the newest copy
             other = titles[t]
@@ -347,6 +350,7 @@ def build():
         t = open(os.path.join(os.path.dirname(__file__), "..", "static", name), encoding="utf-8").read()
         t = t.replace("{BASE}", BASE).replace("{PAGES}", "{:,}".format(pages)).replace("{FILES}", "{:,}".format(len(held)))
         open(d, "w", encoding="utf-8").write(t)
+    files_page(nxt, held, names)
     subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner", "--force-language", "en"], check=True)
     if os.path.exists(PUBLIC):
         shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
@@ -354,6 +358,48 @@ def build():
     os.rename(nxt, PUBLIC)
     shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
     print("built", pages, "pages,", len(held), "files ->", PUBLIC)
+
+
+KINDS = [("pdf", "PDF documents"), ("page", "Web pages"), ("image", "Images"), ("other", "Style sheets, scripts, fonts and other files")]
+
+
+def kind(rec):
+    m, p = rec["mime"], rec["path"].lower()
+    if "pdf" in m or p.endswith(".pdf"):
+        return "pdf"
+    if "html" in m:
+        return "page"
+    if m.startswith("image/") or p.endswith((".jpg", ".jpeg", ".png", ".gif", ".svg", ".webp", ".ico")):
+        return "image"
+    return "other"
+
+
+def files_page(nxt, held, names):
+    """files/index.html: every file in this copy, with the address it had on the live site and its Wayback Machine copy"""
+    e = html.escape
+    groups = {k: [] for k, _ in KINDS}
+    for k, rec in held.items():
+        groups[kind(rec)].append(rec)
+    nav, body = [], []
+    for g, label in KINDS:
+        recs = sorted(groups[g], key=lambda r: r["url"].lower())
+        if not recs:
+            continue
+        nav.append('<a href="#%s">%s (%s)</a>' % (g, label, "{:,}".format(len(recs))))
+        rows = []
+        for r in recs:
+            here = r["path"][: -len("index.html")] if r["path"].endswith("index.html") else r["path"]
+            name = names.get(key(r["url"])) if g == "page" else None
+            rows.append('<tr><td><a href="%s%s">%s</a>%s</td><td class="u">%s</td><td class="d">%s</td><td><a href="%s">Wayback</a></td></tr>' % (
+                BASE, e(here, True), e(here or "(home page)"), ('<div class="t">%s</div>' % e(name)) if name else "",
+                e(r["url"]), fmt(r["ts"]), e(WB.format(ts=r["ts"], url=r["url"]), True)))
+        body.append('<h2 id="%s">%s <span>%s</span></h2><table><thead><tr><th>In this copy</th><th>Original address on the live site</th>'
+                    '<th>Archived</th><th></th></tr></thead><tbody>%s</tbody></table>' % (g, label, "{:,}".format(len(recs)), "".join(rows)))
+    t = open(os.path.join(os.path.dirname(__file__), "..", "templates", "files.html"), encoding="utf-8").read()
+    t = (t.replace("{BASE}", BASE).replace("{FILES}", "{:,}".format(len(held))).replace("{NAV}", " &middot; ".join(nav))
+         .replace("{TABLES}", "\n".join(body)))
+    os.makedirs(os.path.join(nxt, "files"), exist_ok=True)
+    open(os.path.join(nxt, "files", "index.html"), "w", encoding="utf-8").write(t)
 
 
 def repair():
