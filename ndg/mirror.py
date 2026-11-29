@@ -327,6 +327,9 @@ def build():
                 main["data-pagefind-body"] = ""
             foot = soup.find("footer", id="footer")
             pp = foot.find("a", string=re.compile(r"^\s*Privacy Policy\s*$")) if foot else None
+            for sc in (foot.find_all("script") if foot else []):
+                if "getFullYear" in sc.get_text():
+                    sc.replace_with("2025")     # the footer printed the visitor's current year; show the year the site went down
             if pp is not None:          # the site's own footer line: Privacy Policy | Files in this archive | © ...
                 pp.insert_after(BeautifulSoup(' | <a href="%sfiles/">Files in this archive</a>' % BASE, "html.parser"))
             if soup.body:
