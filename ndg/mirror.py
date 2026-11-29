@@ -325,6 +325,10 @@ def build():
             main = soup.find("main") or soup.find(id="content")
             if main is not None and k not in skip:
                 main["data-pagefind-body"] = ""
+            foot = soup.find("footer", id="footer")
+            pp = foot.find("a", string=re.compile(r"^\s*Privacy Policy\s*$")) if foot else None
+            if pp is not None:          # the site's own footer line: Privacy Policy | Files in this archive | © ...
+                pp.insert_after(BeautifulSoup(' | <a href="%sfiles/">Files in this archive</a>' % BASE, "html.parser"))
             if soup.body:
                 soup.body.insert(0, BeautifulSoup(BANNER.format(DATE=fmt(rec["ts"]), WB=WB.format(ts=rec["ts"], url=rec["url"]), BASE=BASE), "html.parser"))
             out = str(soup)
