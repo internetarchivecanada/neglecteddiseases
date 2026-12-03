@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlsplit, unquote
 import requests, surt
 from bs4 import BeautifulSoup
+from . import rebuilt_strip  # the shared "USAID, Rebuilt" bar; owned by the usaid-rebuilt repo, do not edit the copy here
 
 DATA = os.environ.get("NDG_DATA", "data")
 PUBLIC = os.environ.get("NDG_PUBLIC", "public")
@@ -334,6 +335,10 @@ def build():
                 pp.insert_after(BeautifulSoup(' | <a href="%sfiles/">Files in this archive</a>' % BASE, "html.parser"))
             if soup.body:
                 soup.body.insert(0, BeautifulSoup(BANNER.format(DATE=fmt(rec["ts"]), WB=WB.format(ts=rec["ts"], url=rec["url"]), BASE=BASE), "html.parser"))
+                # the shared "USAID, Rebuilt" bar goes above our banner; its style goes in <head>
+                style = BeautifulSoup(rebuilt_strip.css_tag(), "html.parser")
+                soup.body.insert(0, BeautifulSoup(rebuilt_strip.html("neglecteddiseases"), "html.parser"))
+                (soup.head.append if soup.head else lambda t: soup.body.insert(0, t))(style)
             out = str(soup)
             # anything left (data-* attributes, inline filters, script settings): rewrite every remaining address on the site
             def fix(m):
@@ -356,9 +361,11 @@ def build():
         os.makedirs(os.path.dirname(d), exist_ok=True)
         t = open(os.path.join(os.path.dirname(__file__), "..", "static", name), encoding="utf-8").read()
         t = t.replace("{BASE}", BASE).replace("{PAGES}", "{:,}".format(pages)).replace("{FILES}", "{:,}".format(len(held)))
+        if name.endswith(".html"):
+            t = rebuilt_strip.inject(t, "neglecteddiseases")
         open(d, "w", encoding="utf-8").write(t)
     files_page(nxt, held, names)
-    subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner", "--force-language", "en"], check=True)
+    subprocess.run([sys.executable, "-m", "pagefind", "--site", nxt, "--exclude-selectors", "#ia-archive-banner", "--exclude-selectors", "#ur-strip", "--force-language", "en"], check=True)
     if os.path.exists(PUBLIC):
         shutil.rmtree(PUBLIC + ".old", ignore_errors=True)
         os.rename(PUBLIC, PUBLIC + ".old")
@@ -406,6 +413,7 @@ def files_page(nxt, held, names):
     t = (t.replace("{BASE}", BASE).replace("{FILES}", "{:,}".format(len(held))).replace("{NAV}", " &middot; ".join(nav))
          .replace("{TABLES}", "\n".join(body)))
     os.makedirs(os.path.join(nxt, "files"), exist_ok=True)
+    t = rebuilt_strip.inject(t, "neglecteddiseases")
     open(os.path.join(nxt, "files", "index.html"), "w", encoding="utf-8").write(t)
 
 
